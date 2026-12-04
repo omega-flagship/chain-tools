@@ -14,7 +14,23 @@ import time
 import urllib.error
 import urllib.request
 
-from chain_observer import ChainError, _NoRedirects, _observer_url
+from chain_observer import ASI_TESTNET_RPC, DEFAULT_OBSERVER, ChainError, ObserverClient, _NoRedirects, _observer_url
+
+
+ASI_TESTNET_VALIDATOR = ASI_TESTNET_RPC + "/validator"
+ASI_TESTNET_GENESIS = "e3cffc94f51844d18eda9c60aff8f0560af0dc2fe9f100fda6aaa8f87cca39f1"
+# First deploy in the public genesis block. The ingress exposes its finalization
+# on the validator route even though block headers are served only on the read route.
+ASI_TESTNET_GENESIS_DEPLOY = ("3045022100b1dcccbfceabe2a7f90711154d870141df3ea5dc6442d031e88e1b8840ca0514"
+                              "02206eb9f588ef7a44e93cff570fbf3f1e4e9d9a0c8ada8e928941654061771306bf")
+ASI_TESTNET_CHECKPOINTS = {
+    "root": (ASI_TESTNET_GENESIS, ASI_TESTNET_GENESIS_DEPLOY),
+    "testnet": (
+        "43eba30096f079019214fcba5c48d4afc8e2a0897a6835ea4d82c682e7f159c0",
+        "3045022100d44bd6e47f44b6dbb72aab9e3c921f7022aeacdfa40c2cdae545de7634f2a58"
+        "002207f92c48f04d64a35e680ac9e6f1aa9bc0e7da44072f2ff57dd6c287b67057d45",
+    ),
+}
 
 
 def _varint(number):
@@ -69,15 +85,30 @@ def decode(expr):
 
 
 class Deployer:
-    def __init__(self):
-        self.base = _observer_url(os.getenv("CHAIN_DEPLOY_URL", "http://127.0.0.1:40413"))
+    def __init__(self, *, network=None, shard=None, observer_url=None, deploy_url=None):
+        url = os.getenv("CHAIN_DEPLOY_URL", "http://127.0.0.1:40413") if deploy_url is None else deploy_url
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
-        self.shard = os.getenv("CHAIN_SHARD_ID", "root")
-        self.network = os.getenv("CHAIN_NETWORK_ID", "testnet")
+        self.shard = os.getenv("CHAIN_SHARD_ID", "root") if shard is None else shard
+        self.network = os.getenv("CHAIN_NETWORK_ID", "testnet") if network is None else network
+        self.observer = ObserverClient(os.getenv("CHAIN_OBSERVER_URL", DEFAULT_OBSERVER) if observer_url is None else observer_url,
+                                       shard_id=self.shard, network_id=self.network,
+                                       timeout=os.getenv("CHAIN_QUERY_TIMEOUT", "30"))
+        if url in (ASI_TESTNET_VALIDATOR, ASI_TESTNET_VALIDATOR + "/"):
+            self.base = ASI_TESTNET_VALIDATOR
+            if self.network != "ASItestnet" or self.observer.observer != ASI_TESTNET_RPC or self.shard not in ASI_TESTNET_CHECKPOINTS:
+                raise ChainError("wrong_chain", "Configure the paired ASItestnet endpoints and a known public shard")
+            self.public_genesis_hash, self._genesis_deploy = ASI_TESTNET_CHECKPOINTS[self.shard]
+        else:
+            self.base = _observer_url(url)
+            if ASI_TESTNET_RPC in (self.base, self.observer.observer):
+                raise ChainError("wrong_chain", "The ASI public testnet requires its /validator write endpoint")
 
     def request(self, path, payload=None):
         body = None if payload is None else json.dumps(payload).encode()
-        req = urllib.request.Request(self.base + "/api/" + path, data=body,
+        base = self.base
+        if base == ASI_TESTNET_VALIDATOR and (path.startswith("deploy/") or path == "data-at-name-by-block-hash"):
+            base = ASI_TESTNET_RPC
+        req = urllib.request.Request(base + "/api/" + path, data=body,
                                      headers={"Content-Type": "application/json"})
         try:
             with self.http.open(req, timeout=10) as response:
@@ -87,17 +118,29 @@ class Deployer:
                 reason = exc.read(1000).decode(errors="replace")
             raise ChainError("node_error", f"{path}: HTTP {exc.code} {reason}", http_status=exc.code) from None
 
-    def prepare(self, term):
+    def writer_status(self):
         status = self.request("status")
         if (status.get("networkId") != self.network or status.get("shardId") != self.shard
                 or status.get("isReady") is not True or status.get("isReadOnly") is not False):
             raise ChainError("wrong_chain", "The deploy endpoint must be a ready writer on the configured network and shard")
-        key_path = os.getenv("CHAIN_DEPLOY_KEY_FILE")
-        public_key = os.getenv("CHAIN_DEPLOY_PUBLIC_KEY")
+        if self.base == ASI_TESTNET_VALIDATOR:
+            proof = self.request("deploy-finalization-status/" + self._genesis_deploy)
+            if (status.get("isValidator") is not True or proof.get("state") != "Finalized"
+                    or proof.get("latest_block_hash") != self.public_genesis_hash):
+                raise ChainError("wrong_chain", "Public validator did not confirm the ASI testnet genesis block")
+        return status
+
+    def prepare(self, term, *, wallet_public_key=None):
+        status = self.writer_status()
+        key_path = os.getenv("CHAIN_DEPLOY_KEY_FILE") if wallet_public_key is None else None
+        public_key = os.getenv("CHAIN_DEPLOY_PUBLIC_KEY") if wallet_public_key is None else wallet_public_key
         if bool(public_key) == bool(key_path):
             raise ValueError("Configure exactly one of CHAIN_DEPLOY_PUBLIC_KEY and CHAIN_DEPLOY_KEY_FILE on the Hive host")
-        latest = self.request("last-finalized-block?view=summary")
-        block = latest.get("blockInfo", latest)["blockNumber"]
+        if self.base == ASI_TESTNET_VALIDATOR:
+            block = self.observer.finalized_block()["blockNumber"]
+        else:
+            latest = self.request("last-finalized-block?view=summary")
+            block = latest.get("blockInfo", latest)["blockNumber"]
         fields = (time.time_ns() // 1_000_000, block, self.shard, 5_000_000, int(status["minPhloPrice"]))
         if public_key:
             try:
@@ -127,7 +170,14 @@ class Deployer:
             return {"state": "refused", "id": deploy_id, "message": state}
         if state != "Finalized":
             return {"state": "pending", "id": deploy_id, "message": state}
-        detail = self.request("deploy/" + deploy_id)
+        try:
+            detail = self.request("deploy/" + deploy_id)
+        except ChainError as exc:
+            if self.base == ASI_TESTNET_VALIDATOR and exc.http_status == 404:
+                return {"state": "pending", "id": deploy_id}
+            raise
+        if self.base == ASI_TESTNET_VALIDATOR and detail.get("blockHash") != status.get("latest_block_hash"):
+            return {"state": "pending", "id": deploy_id}
         if detail.get("errored") or detail.get("systemDeployError"):
             return {"state": "refused", "id": deploy_id, "message": "Deploy execution failed"}
         result = self.request("data-at-name-by-block-hash", {

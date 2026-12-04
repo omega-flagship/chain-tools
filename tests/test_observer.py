@@ -131,14 +131,17 @@ class ObserverTests(unittest.TestCase):
                 self.failure("route_refused", self.client._request, method, path, {})
         self.assertEqual(self.server.calls, [])
 
-    def test_only_local_observer_urls_are_accepted(self):
+    def test_loopback_and_public_testnet_observer_urls(self):
         for url in ["https://127.0.0.1:40453", "http://example.org", "http://192.168.1.2:40453",
                     "http://user:password@127.0.0.1", self.url + "/api/deploy", self.url + "?x=1",
-                    self.url + "#frag", "http://localhost:0", "file:///tmp/query", "http://localh\nost"]:
+                    self.url + "#frag", "http://localhost:0", "file:///tmp/query", "http://localh\nost",
+                    chain.ASI_TESTNET_RPC + "/validator", chain.ASI_TESTNET_RPC + ".example.org",
+                    chain.ASI_TESTNET_RPC.replace("https:", "http:")]:
             with self.subTest(url=url):
                 self.failure("invalid_observer", chain.ObserverClient, url)
         for url in [self.url, self.url + "/api/", "http://localhost:40453", "http://[::1]:40453"]:
             self.assertTrue(chain.ObserverClient(url).observer.startswith("http://"))
+        self.assertEqual(chain.ObserverClient(chain.ASI_TESTNET_RPC + "/api/").observer, chain.ASI_TESTNET_RPC)
 
     def test_invalid_timeouts(self):
         for timeout in [0, -1, 121, "nan", "inf", "invalid"]:
