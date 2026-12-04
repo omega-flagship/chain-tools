@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_OBSERVER = "http://127.0.0.1:40453"
+ASI_TESTNET_RPC = "https://rpc.testnet.asichain.io"
 MAX_TERM_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 BLOCK_HASH = re.compile(r"[0-9a-fA-F]{64}\Z")
@@ -51,6 +52,8 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _observer_url(value):
+    if value in (ASI_TESTNET_RPC, ASI_TESTNET_RPC + "/", ASI_TESTNET_RPC + "/api", ASI_TESTNET_RPC + "/api/"):
+        return ASI_TESTNET_RPC
     try:
         parts = urllib.parse.urlsplit(value)
         host = parts.hostname
@@ -63,7 +66,7 @@ def _observer_url(value):
                 or any(c.isspace() for c in value)):
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
-        raise ChainError("invalid_observer", "Observer must be a local HTTP URL, e.g. http://127.0.0.1:40453") from None
+        raise ChainError("invalid_observer", "Use a loopback HTTP observer or the ASI public testnet HTTPS RPC") from None
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
@@ -85,7 +88,7 @@ class ObserverClient:
         if not isinstance(shard_id, str) or not shard_id or not isinstance(network_id, str) or not network_id:
             raise ChainError("invalid_identity", "Expected shard and network IDs must be nonempty strings")
         self.shard_id, self.network_id = shard_id, network_id
-        # Local node traffic must not inherit proxy settings or follow redirects.
+        # Use the configured endpoint directly and verify HTTPS with the system trust store.
         self._http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 
     @classmethod

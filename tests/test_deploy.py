@@ -1,5 +1,6 @@
 """Host-side F1R3node serialization and finalization regressions."""
 import importlib.util
+from io import BytesIO
 import os
 import sys
 import tempfile
@@ -9,10 +10,76 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "host"), str(ROOT / "modules/chain_observer/src")]
-from omega_chain_deploy import Deployer, sign
+from chain_observer import ASI_TESTNET_RPC, ChainError
+from omega_chain_deploy import ASI_TESTNET_GENESIS, ASI_TESTNET_GENESIS_DEPLOY, ASI_TESTNET_VALIDATOR, Deployer, sign
 
 
 class DeployTests(unittest.TestCase):
+    def test_rebuilt_public_shard_cannot_attest_with_the_old_genesis(self):
+        writer = Deployer(network="ASItestnet", shard="testnet", observer_url=ASI_TESTNET_RPC,
+                          deploy_url=ASI_TESTNET_VALIDATOR)
+        status = {"networkId": "ASItestnet", "shardId": "testnet", "isReady": True,
+                  "isValidator": True, "isReadOnly": False}
+        for proved in (ASI_TESTNET_GENESIS, writer.public_genesis_hash):
+            proof = {"state": "Finalized", "latest_block_hash": proved}
+            with self.subTest(proved=proved), patch.object(writer, "request", side_effect=[status, proof]):
+                if proved == ASI_TESTNET_GENESIS:
+                    with self.assertRaises(ChainError):
+                        writer.writer_status()
+                else:
+                    self.assertEqual(writer.writer_status(), status)
+
+    def test_split_public_gateway_and_validator_genesis(self):
+        env = {"CHAIN_NETWORK_ID": "ASItestnet", "CHAIN_SHARD_ID": "root",
+               "CHAIN_OBSERVER_URL": ASI_TESTNET_RPC, "CHAIN_DEPLOY_URL": ASI_TESTNET_VALIDATOR}
+        with patch.dict(os.environ, env):
+            writer = Deployer()
+            for path, payload, host in [("status", None, ASI_TESTNET_VALIDATOR),
+                                        ("deploy", {"test": 1}, ASI_TESTNET_VALIDATOR),
+                                        ("deploy-finalization-status/ab", None, ASI_TESTNET_VALIDATOR),
+                                        ("deploy/ab", None, ASI_TESTNET_RPC),
+                                        ("data-at-name-by-block-hash", {}, ASI_TESTNET_RPC)]:
+                with patch.object(writer.http, "open", return_value=BytesIO(b"{}")) as opened:
+                    writer.request(path, payload)
+                    self.assertEqual(opened.call_args.args[0].full_url, host + "/api/" + path)
+            status = {"networkId": "ASItestnet", "shardId": "root", "isReady": True,
+                      "isValidator": True, "isReadOnly": False}
+            proof = {"state": "Finalized", "latest_block_hash": ASI_TESTNET_GENESIS}
+            with patch.object(writer, "request", side_effect=[status, proof]) as request:
+                self.assertEqual(writer.writer_status(), status)
+                request.assert_called_with("deploy-finalization-status/" + ASI_TESTNET_GENESIS_DEPLOY)
+            with patch.object(writer, "request", side_effect=[status, {**proof, "latest_block_hash": "0"*64}]):
+                with self.assertRaises(ChainError):
+                    writer.writer_status()
+            with patch.dict(os.environ, {"CHAIN_OBSERVER_URL": "http://localhost:40453"}):
+                with self.assertRaises(ChainError):
+                    Deployer()
+
+            final = {"state": "Finalized", "latest_block_hash": "ab"*32}
+            for lag in (ChainError("missing", "Observer catching up", http_status=404), {"blockHash": "cd"*32}):
+                with patch.object(writer, "request", side_effect=[final, lag]):
+                    self.assertEqual(writer.receipt("aa"*70)["state"], "pending")
+            result = {"expr": [{"ExprString": {"data": "ok"}}]}
+            with patch.object(writer, "request", side_effect=[final, {"blockHash": "ab"*32}, result]):
+                self.assertEqual(writer.receipt("aa"*70)["value"], "ok")
+
+    @unittest.skipUnless(importlib.util.find_spec("omega_chain_wallet"), "install the host wallet")
+    def test_explicit_profiles_keep_separate_observers_during_prepare(self):
+        env = {"CHAIN_NETWORK_ID": "localnet", "CHAIN_OBSERVER_URL": "http://localhost:40453",
+               "CHAIN_SHARD_ID": "local-shard", "CHAIN_DEPLOY_URL": "http://localhost:40413"}
+        with patch.dict(os.environ, env):
+            local = Deployer()
+            public = Deployer(network="ASItestnet", shard="root", observer_url=ASI_TESTNET_RPC,
+                              deploy_url=ASI_TESTNET_VALIDATOR)
+            self.assertEqual(local.observer.observer, "http://localhost:40453")
+            self.assertEqual(public.observer.network_id, "ASItestnet")
+            with patch.object(public, "writer_status", return_value={"minPhloPrice": 1}), \
+                    patch.object(public.observer, "finalized_block", return_value={"blockNumber": 42}), \
+                    patch("omega_chain_deploy._signed_deploy", return_value={}) as sign:
+                public.prepare("Nil", wallet_public_key="04" + "0" * 128)
+            self.assertEqual(sign.call_args.args[2:4], (42, "root"))
+            self.assertEqual(os.environ["CHAIN_SHARD_ID"], "local-shard")
+
     @unittest.skipUnless(importlib.util.find_spec("coincurve"), "install the deploy extra")
     def test_matches_independent_uint256_deploy_signer(self):
         signed = sign("new out in { out!(42) }", "1".zfill(64), 123456789, 7, "root", 5_000_000, 1)

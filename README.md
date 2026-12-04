@@ -1,7 +1,7 @@
 # Chain tools
 
-A native OmegaHive module and Python CLI for read-only queries against the local
-F1R3node Rust observer, plus an optional host-side signed deploy adapter. The
+A native OmegaHive module and Python CLI for read-only queries against a local
+F1R3node Rust observer or the ASI public testnet, plus an optional host-side signed deploy adapter. The
 observer client requires Python 3.12 or later and has no runtime package dependencies.
 
 The local default is **http://127.0.0.1:40453**, the HTTP API published by
@@ -82,7 +82,8 @@ does not return exploratory results.
 CLI options precede the subcommand. Configuration belongs to the operator; a
 Hive skill takes source and, optionally, a block hash, never a destination URL.
 
-Only HTTP loopback addresses are accepted. Proxy environment variables are
+The client accepts HTTP loopback addresses and the public HTTPS observer at
+`https://rpc.testnet.asichain.io`. Proxy environment variables are
 ignored and HTTP redirects are refused. Every query first requires the node to
 report `isReadOnly: true`, `isValidator: false`, `isReady: true` and the expected
 shard/network identity.
@@ -173,6 +174,13 @@ F1R3node's uint256 phlo-price wire format. Prepare gives the caller the deploy
 signature before submission so an interrupted write can be reconciled. Minds
 interact through the Hive's existing authenticated `app-act` skill and the
 benchmark's named actions. The signing adapter is installed on the host only.
+
+For the ASI public testnet, set `CHAIN_NETWORK_ID=ASItestnet`, `CHAIN_SHARD_ID=root`,
+`CHAIN_OBSERVER_URL=https://rpc.testnet.asichain.io` and
+`CHAIN_DEPLOY_URL=https://rpc.testnet.asichain.io/validator`. The validator serves
+submission and finalization status. The read API serves finalized blocks, deploy details
+and contract return values. The adapter checks the validator's finalization of a known
+genesis deploy before signing.
 
 ## Tests
 
