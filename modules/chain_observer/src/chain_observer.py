@@ -20,6 +20,7 @@ import urllib.request
 
 DEFAULT_OBSERVER = "http://127.0.0.1:40453"
 ASI_TESTNET_RPC = "https://rpc.testnet.asichain.io"
+SFI_OBSERVER = "http://3.68.98.65:83"
 MAX_TERM_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 BLOCK_HASH = re.compile(r"[0-9a-fA-F]{64}\Z")
@@ -52,8 +53,9 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _observer_url(value):
-    if value in (ASI_TESTNET_RPC, ASI_TESTNET_RPC + "/", ASI_TESTNET_RPC + "/api", ASI_TESTNET_RPC + "/api/"):
-        return ASI_TESTNET_RPC
+    for endpoint in (ASI_TESTNET_RPC, SFI_OBSERVER):
+        if value in (endpoint, endpoint + "/", endpoint + "/api", endpoint + "/api/"):
+            return endpoint
     try:
         parts = urllib.parse.urlsplit(value)
         host = parts.hostname
@@ -66,7 +68,7 @@ def _observer_url(value):
                 or any(c.isspace() for c in value)):
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
-        raise ChainError("invalid_observer", "Use a loopback HTTP observer or the ASI public testnet HTTPS RPC") from None
+        raise ChainError("invalid_observer", "Use a loopback HTTP observer or the ASI or SFI testnet observer") from None
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
@@ -77,8 +79,10 @@ def _block_hash(value):
 
 
 class ObserverClient:
+    _endpoint = staticmethod(_observer_url)
+
     def __init__(self, observer=DEFAULT_OBSERVER, *, timeout=30, shard_id="root", network_id="testnet"):
-        self.observer = _observer_url(observer)
+        self.observer = self._endpoint(observer)
         try:
             self.timeout = float(timeout)
             if not math.isfinite(self.timeout) or not 0 < self.timeout <= 120:
@@ -87,6 +91,8 @@ class ObserverClient:
             raise ChainError("invalid_timeout", "Timeout must be greater than zero and at most 120 seconds") from None
         if not isinstance(shard_id, str) or not shard_id or not isinstance(network_id, str) or not network_id:
             raise ChainError("invalid_identity", "Expected shard and network IDs must be nonempty strings")
+        if self.observer == SFI_OBSERVER and (network_id, shard_id) != ("sfi-testnet", "root"):
+            raise ChainError("wrong_chain", "The SFI observer requires network sfi-testnet and shard root")
         self.shard_id, self.network_id = shard_id, network_id
         # Use the configured endpoint directly and verify HTTPS with the system trust store.
         self._http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())

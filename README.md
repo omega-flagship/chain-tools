@@ -1,7 +1,7 @@
 # Chain tools
 
 A native OmegaHive module and Python CLI for read-only queries against a local
-F1R3node Rust observer or the ASI public testnet, plus an optional host-side signed deploy adapter. The
+F1R3node Rust observer, the ASI public testnet or the SFI testnet, plus an optional host-side signed deploy adapter. The
 observer client requires Python 3.12 or later and has no runtime package dependencies.
 
 The local default is **http://127.0.0.1:40453**, the HTTP API published by
@@ -82,8 +82,8 @@ does not return exploratory results.
 CLI options precede the subcommand. Configuration belongs to the operator; a
 Hive skill takes source and, optionally, a block hash, never a destination URL.
 
-The client accepts HTTP loopback addresses and the public HTTPS observer at
-`https://rpc.testnet.asichain.io`. Proxy environment variables are
+The client accepts HTTP loopback addresses, the ASI observer at
+`https://rpc.testnet.asichain.io` and the SFI observer at `http://3.68.98.65:83`. Proxy environment variables are
 ignored and HTTP redirects are refused. Every query first requires the node to
 report `isReadOnly: true`, `isValidator: false`, `isReady: true` and the expected
 shard/network identity.
@@ -157,23 +157,32 @@ service configuration. The module can be reviewed and enabled separately.
 ## Host-side deploy adapter
 
 The DeFi Benchmark Hive program uses `omega_chain_deploy.Deployer` to prepare a
-secp256k1-signed deploy, submit it to the local queue and follow its canonical
+secp256k1-signed deploy, submit it to the selected validator and follow its canonical
 finalization receipt. Install the optional dependency in the Hive host environment:
 
 ```sh
 uv pip install --python ../omegahive/.venv/bin/python -e '.[deploy]'
 ```
 
+In a wallet-backed app, pass a profile resolved by Omega Chain Wallet to
+`Deployer(wallet_profile=profile)`. This binds the chain ID, shard ID, observer
+and validator together, including custom HTTP(S) gateway prefixes.
+
 Set `CHAIN_DEPLOY_URL` (default `http://127.0.0.1:40413`) and choose one signer:
 
 - For an encrypted host wallet, install the sibling `omega-chain-wallet` package in the same Python environment. Import the funded key using its operator CLI and set `CHAIN_DEPLOY_PUBLIC_KEY` to its full uncompressed public hex key. The wallet returns the deploy signature.
 - For a host-only hex file, set `CHAIN_DEPLOY_KEY_FILE` to the file containing the funded 32-byte key.
 
-Network and shard settings are shared with the observer. The adapter targets
-F1R3node's uint256 phlo-price wire format. Prepare gives the caller the deploy
+Network and shard settings are shared with the observer. The adapter reads the
+validator's `minPhloPrice` before signing. An integer selects the int64 deploy
+format used on SFI devnet. A decimal string selects the uint256 format used on
+ASI public testnet. Prepare gives the caller the deploy
 signature before submission so an interrupted write can be reconciled. Minds
 interact through the Hive's existing authenticated `app-act` skill and the
 benchmark's named actions. The signing adapter is installed on the host only.
+
+For the SFI testnet, set `CHAIN_NETWORK_ID=sfi-testnet`, `CHAIN_SHARD_ID=root`,
+`CHAIN_OBSERVER_URL=http://3.68.98.65:83` and `CHAIN_DEPLOY_URL=http://3.68.98.65:80`.
 
 For the ASI public testnet, set `CHAIN_NETWORK_ID=ASItestnet`, `CHAIN_SHARD_ID=root`,
 `CHAIN_OBSERVER_URL=https://rpc.testnet.asichain.io` and

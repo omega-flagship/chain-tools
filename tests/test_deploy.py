@@ -15,6 +15,21 @@ from omega_chain_deploy import ASI_TESTNET_GENESIS, ASI_TESTNET_GENESIS_DEPLOY, 
 
 
 class DeployTests(unittest.TestCase):
+    def test_sfi_profile_uses_direct_validator_and_requires_paired_endpoints(self):
+        observer, validator = "http://3.68.98.65:83", "http://3.68.98.65:80"
+        fields = dict(network="sfi-testnet", shard="root", observer_url=observer, deploy_url=validator)
+        for url in (validator, validator + "/validator", "http://3.68.98.65"):
+            writer = Deployer(**(fields | {"deploy_url": url}))
+            self.assertEqual(writer.base, validator)
+            with patch.object(writer.http, "open", return_value=BytesIO(b"{}")) as http:
+                writer.request("status")
+                self.assertEqual(http.call_args.args[0].full_url, validator + "/api/status")
+        for changes in ({"shard": "testnet"}, {"network": "ASItestnet"}, {"observer_url": validator},
+                        {"deploy_url": observer}, {"deploy_url": "http://127.0.0.1:40413"},
+                        {"observer_url": "http://127.0.0.1:40453"}, {"deploy_url": validator + "/wrong"}):
+            with self.subTest(changes=changes), self.assertRaises(ChainError):
+                Deployer(**(fields | changes))
+
     def test_rebuilt_public_shard_cannot_attest_with_the_old_genesis(self):
         writer = Deployer(network="ASItestnet", shard="testnet", observer_url=ASI_TESTNET_RPC,
                           deploy_url=ASI_TESTNET_VALIDATOR)
@@ -87,6 +102,41 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(signed["signature"],
                          "304402200a560a7d42b9cc8a8d4778e76a4563d97bcbdcb2a87ffb294a47acdafcbde7b0"
                          "02204ecbd57571180fa2f5734c3d716140297f78e13effde8c7cce7bdd231dbbcf03")
+
+    @unittest.skipUnless(importlib.util.find_spec("omega_chain_wallet"), "requires the optional host wallet")
+    def test_prepare_uses_validator_price_schema_for_wallet_and_file(self):
+        from omega_chain_wallet import Wallet
+
+        # protoc --encode=casper.DeployDataProto using the node's int64 and
+        # uint256 schemas, followed by BLAKE2b-256 and deterministic secp256k1.
+        vectors = [(1, "3044022044c1a725f988faf14fdcee954ae59983c02ae2b7d4fd30ea8c3721cfd27c0760"
+                       "022020c0cfb8b644e238cd269881d58ba5d457ec7a7bd8e600331f41dc29b8017bfe"),
+                   ("1", "304402200a560a7d42b9cc8a8d4778e76a4563d97bcbdcb2a87ffb294a47acdafcbde7b0"
+                         "02204ecbd57571180fa2f5734c3d716140297f78e13effde8c7cce7bdd231dbbcf03")]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "signer.hex"
+        path.write_text("1".zfill(64))
+        self.enterContext(patch.dict(os.environ, {"OMEGA_CHAIN_WALLET_DIR": str(root / "wallet"),
+            "OMEGA_CHAIN_WALLET_CONFIG_DIR": str(root / "config"), "CHAIN_DEPLOY_PUBLIC_KEY": "",
+            "CHAIN_DEPLOY_KEY_FILE": str(path)}))
+        wallet = Wallet.from_env()
+        wallet.initialize()
+        public = wallet.import_secret(bytes.fromhex(path.read_text()))
+        writer = Deployer(network="labnet", shard="root", observer_url="http://localhost:40453",
+                          deploy_url="http://localhost:40413")
+        self.enterContext(patch.object(writer, "request", return_value={"blockNumber": 7}))
+        self.enterContext(patch("omega_chain_deploy.time.time_ns", return_value=123456789000000))
+        for price, signature in vectors:
+            with self.subTest(price=price), patch.object(writer, "writer_status", return_value={"minPhloPrice": price}):
+                for key in (public, None):
+                    tx = writer.prepare("new out in { out!(42) }", wallet_public_key=key)
+                    self.assertIs(type(tx["data"]["phloPrice"]), type(price))
+                    self.assertEqual((tx["data"]["phloPrice"], tx["signature"]), (price, signature))
+        with patch.object(Wallet, "sign_digest", side_effect=AssertionError("signed an invalid price")):
+            for price in (-1, 2**63, str(2**256), True, 1.5, None, "1.0"):
+                with self.subTest(price=price), patch.object(writer, "writer_status", return_value={"minPhloPrice": price}):
+                    with self.assertRaisesRegex(ValueError, "(?i)phlo price"):
+                        writer.prepare("Nil", wallet_public_key=public)
 
     @unittest.skipUnless(importlib.util.find_spec("omega_chain_wallet"), "requires the optional host wallet")
     def test_wallet_and_file_sign_the_same_deploy(self):
