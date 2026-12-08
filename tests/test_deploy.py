@@ -2,8 +2,11 @@
 import importlib.util
 from io import BytesIO
 import os
+import socket
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -77,6 +80,51 @@ class DeployTests(unittest.TestCase):
             result = {"expr": [{"ExprString": {"data": "ok"}}]}
             with patch.object(writer, "request", side_effect=[final, {"blockHash": "ab"*32}, result]):
                 self.assertEqual(writer.receipt("aa"*70)["value"], "ok")
+
+    @unittest.skipUnless(importlib.util.find_spec("omega_chain_wallet"), "requires the host wallet")
+    def test_personal_wallet_deploy_pins_validator_and_preserves_host_and_sni(self):
+        from dataclasses import replace
+
+        from omega_chain_deploy import _PinnedHTTPSConnection
+        from omega_chain_wallet.networks import NetworkProfile
+
+        fields = dict(name="Remote", chain="labnet", shard="root",
+                      observer="https://observer.example:8443", validator="https://validator.example:8444")
+        profile = replace(NetworkProfile.parse(fields), pin_endpoints=True)
+        lookups = {}
+
+        def rebind_after_first_answer(host, port, **kwargs):
+            lookups[host] = lookups.get(host, 0) + 1
+            address = ({"observer.example": "93.184.216.34", "validator.example": "8.8.8.8"}
+                       if lookups[host] == 1 else {"observer.example": "127.0.0.1",
+                                                   "validator.example": "169.254.169.254"})[host]
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port))]
+
+        with patch("omega_chain_wallet.faucets.socket.getaddrinfo", side_effect=rebind_after_first_answer):
+            writer = Deployer(wallet_profile=profile)
+        self.assertTrue(writer.pinned_wallet_profile)
+
+        request = urllib.request.Request("https://validator.example:8444/api/status")
+        with patch("omega_chain_deploy.socket.create_connection", side_effect=OSError("stop after connect")) as connect:
+            with self.assertRaises(urllib.error.URLError):
+                writer.http.open(request, timeout=1)
+        self.assertEqual(connect.call_args.args[0], ("8.8.8.8", 8444))
+        self.assertEqual(lookups, {"observer.example": 1, "validator.example": 1})
+
+        sock = unittest.mock.MagicMock()
+        connection = _PinnedHTTPSConnection("validator.example:8444", pinned_ip="8.8.8.8")
+        context = unittest.mock.MagicMock()
+        context.wrap_socket.return_value = sock
+        connection._context = context
+        with patch("omega_chain_deploy.socket.create_connection", return_value=sock) as connect:
+            connection.connect()
+        connection.putrequest("GET", "/api/status")
+        connection.endheaders()
+        sent = b"".join(call.args[0] for call in sock.sendall.call_args_list)
+        self.assertIn(b"Host: validator.example:8444\r\n", sent)
+        context.wrap_socket.assert_called_once_with(sock, server_hostname="validator.example")
+        self.assertEqual(connect.call_args.args[0], ("8.8.8.8", 8444))
+        connection.close()
 
     @unittest.skipUnless(importlib.util.find_spec("omega_chain_wallet"), "install the host wallet")
     def test_explicit_profiles_keep_separate_observers_during_prepare(self):

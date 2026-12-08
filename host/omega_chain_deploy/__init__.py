@@ -6,12 +6,15 @@ app actions and never receive the signing key or a generic signing skill.
 
 import hashlib
 from functools import partial
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from chain_observer import ASI_TESTNET_RPC, DEFAULT_OBSERVER, SFI_OBSERVER, ChainError, ObserverClient, _NoRedirects, _observer_url
@@ -34,6 +37,67 @@ ASI_TESTNET_CHECKPOINTS = {
         "002207f92c48f04d64a35e680ac9e6f1aa9bc0e7da44072f2ff57dd6c287b67057d45",
     ),
 }
+
+
+def _connection_key(url):
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.scheme, (parts.hostname or "").casefold(), port
+
+
+def _pinned_address(req, pins):
+    return pins.get(_connection_key(req.full_url))
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, **kwargs)
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, *, pinned_ip, **kwargs):
+        self._pinned_ip = pinned_ip
+        super().__init__(host, **kwargs)
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pins):
+        super().__init__()
+        self._pins = pins
+
+    def http_open(self, req):
+        address = _pinned_address(req, self._pins)
+        if address is None:
+            return super().http_open(req)
+        return self.do_open(partial(_PinnedHTTPConnection, pinned_ip=address), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pins):
+        super().__init__()
+        self._pins = pins
+
+    def https_open(self, req):
+        address = _pinned_address(req, self._pins)
+        if address is None:
+            return super().https_open(req)
+        return self.do_open(partial(_PinnedHTTPSConnection, pinned_ip=address), req,
+                            context=self._context)
+
+
+def _http_opener(pins=None):
+    handlers = [urllib.request.ProxyHandler({}), _NoRedirects()]
+    if pins:
+        handlers.extend((_PinnedHTTPHandler(pins), _PinnedHTTPSHandler(pins)))
+    return urllib.request.build_opener(*handlers)
 
 
 def _varint(number):
@@ -104,19 +168,29 @@ class _WalletObserver(ObserverClient):
 class Deployer:
     def __init__(self, *, network=None, shard=None, observer_url=None, deploy_url=None, wallet_profile=None):
         observer_type = ObserverClient
+        pins = {}
         if wallet_profile is not None:
             if any(field is not None for field in (network, shard, observer_url, deploy_url)):
                 raise ValueError("A wallet profile supplies the entire chain connection.")
             network, shard = wallet_profile.chain, wallet_profile.shard
             observer_url, deploy_url = wallet_profile.observer, wallet_profile.validator
             observer_type = _WalletObserver
+            if getattr(wallet_profile, "pin_endpoints", False):
+                from omega_chain_wallet.faucets import public_endpoint_destination
+
+                for endpoint in (observer_url, deploy_url):
+                    destination, _ = public_endpoint_destination(endpoint)
+                    pins.setdefault(_connection_key(endpoint), urllib.parse.urlsplit(str(destination)).hostname)
         url = os.getenv("CHAIN_DEPLOY_URL", "http://127.0.0.1:40413") if deploy_url is None else deploy_url
-        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
+        self.http = _http_opener(pins)
+        self.pinned_wallet_profile = bool(pins)
         self.shard = os.getenv("CHAIN_SHARD_ID", "root") if shard is None else shard
         self.network = os.getenv("CHAIN_NETWORK_ID", "testnet") if network is None else network
         self.observer = observer_type(os.getenv("CHAIN_OBSERVER_URL", DEFAULT_OBSERVER) if observer_url is None else observer_url,
                                       shard_id=self.shard, network_id=self.network,
                                       timeout=os.getenv("CHAIN_QUERY_TIMEOUT", "30"))
+        if pins:
+            self.observer._http = _http_opener(pins)
         if url in (ASI_TESTNET_VALIDATOR, ASI_TESTNET_VALIDATOR + "/"):
             self.base = ASI_TESTNET_VALIDATOR
             if self.network != "ASItestnet" or self.observer.observer != ASI_TESTNET_RPC or self.shard not in ASI_TESTNET_CHECKPOINTS:
